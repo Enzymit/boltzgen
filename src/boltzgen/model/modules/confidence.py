@@ -114,25 +114,63 @@ class ConfidenceModule(nn.Module):
         run_sequentially=False,
         use_kernels: bool = False,
     ):
+        if x_pred.dim() == 4 and x_pred.shape[0] == 1 and x_pred.shape[1] == multiplicity:
+            x_pred = x_pred.reshape(multiplicity, x_pred.shape[2], x_pred.shape[3])
+
+        if not run_sequentially and multiplicity > 1 and not self.training and z.shape[0] == 1:
+            oom_retry = False
+            try:
+                return self._forward_impl(
+                    s_inputs=s_inputs,
+                    s=s,
+                    z=z,
+                    x_pred=x_pred,
+                    feats=feats,
+                    pred_distogram_logits=pred_distogram_logits,
+                    multiplicity=multiplicity,
+                    s_diffusion=s_diffusion,
+                    use_kernels=use_kernels,
+                )
+            except torch.cuda.OutOfMemoryError:
+                oom_retry = True
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                oom_retry = True
+            if oom_retry:
+                if z.is_cuda:
+                    torch.cuda.empty_cache()
+                return self.forward(
+                    s_inputs=s_inputs,
+                    s=s,
+                    z=z,
+                    x_pred=x_pred,
+                    feats=feats,
+                    pred_distogram_logits=pred_distogram_logits,
+                    multiplicity=multiplicity,
+                    s_diffusion=s_diffusion,
+                    run_sequentially=True,
+                    use_kernels=use_kernels,
+                )
+
         if run_sequentially and multiplicity > 1:
             assert z.shape[0] == 1, "Not supported with batch size > 1"
             out_dicts = []
             for sample_idx in range(multiplicity):
                 out_dicts.append(  # noqa: PERF401
-                    self.forward(
-                        s_inputs,
-                        s,
-                        z,
-                        x_pred[sample_idx : sample_idx + 1],
-                        feats,
-                        pred_distogram_logits,
+                    self._forward_impl(
+                        s_inputs=s_inputs,
+                        s=s,
+                        z=z,
+                        x_pred=x_pred[sample_idx : sample_idx + 1],
+                        feats=feats,
+                        pred_distogram_logits=pred_distogram_logits,
                         multiplicity=1,
                         s_diffusion=(
                             s_diffusion[sample_idx : sample_idx + 1]
                             if s_diffusion is not None
                             else None
                         ),
-                        run_sequentially=False,
                         use_kernels=use_kernels,
                     )
                 )
@@ -153,6 +191,31 @@ class ConfidenceModule(nn.Module):
                         pair_chains_dict[chain_idx1] = chains_dict
                     out_dict[key] = pair_chains_dict
             return out_dict
+
+        return self._forward_impl(
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            x_pred=x_pred,
+            feats=feats,
+            pred_distogram_logits=pred_distogram_logits,
+            multiplicity=multiplicity,
+            s_diffusion=s_diffusion,
+            use_kernels=use_kernels,
+        )
+
+    def _forward_impl(
+        self,
+        s_inputs,  # Float['b n ts']
+        s,  # Float['b n ts']
+        z,  # Float['b n n tz']
+        x_pred,  # Float['bm m 3']
+        feats,
+        pred_distogram_logits,
+        multiplicity=1,
+        s_diffusion=None,
+        use_kernels: bool = False,
+    ):
 
         s_inputs = self.s_inputs_norm(s_inputs)
         if not self.no_update_s:
@@ -278,7 +341,7 @@ class ConfidenceHeads(nn.Module):
         multiplicity=1,
     ):
         if self.use_separate_heads:
-            asym_id_token = feats["asym_id"]
+            asym_id_token = feats["asym_id"].repeat_interleave(multiplicity, 0)
             is_same_chain = asym_id_token.unsqueeze(-1) == asym_id_token.unsqueeze(-2)
             is_different_chain = ~is_same_chain
 
@@ -359,47 +422,40 @@ class ConfidenceHeads(nn.Module):
                 .reshape(1, 1, -1)
                 .to(resolved_logits.device)
             )
+            atoms_per_token = feats["atom_to_token"].sum(1)
+            max_atoms_observed = int(atoms_per_token.max().item()) if atoms_per_token.numel() > 0 else 0
+            if max_atoms_observed > self.max_num_atoms_per_token:
+                raise ValueError(
+                    f"Token has {max_atoms_observed} atoms, exceeding "
+                    f"ConfidenceHeads.max_num_atoms_per_token={self.max_num_atoms_per_token}."
+                )
             max_num_atoms_mask = (
-                feats["atom_to_token"].sum(1).unsqueeze(-1) > arange_max_num_atoms
+                atoms_per_token.unsqueeze(-1) > arange_max_num_atoms
             )
-            resolved_logits = resolved_logits[:, max_num_atoms_mask.squeeze(0)]
-            resolved_logits = pad(
-                resolved_logits,
-                (
-                    0,
-                    0,
-                    0,
-                    int(
-                        feats["atom_pad_mask"].shape[1]
-                        - feats["atom_pad_mask"].sum().item()
-                    ),
-                ),
-                value=0,
-            )
+            B_feat = feats["atom_pad_mask"].shape[0]
+            A_pad = feats["atom_pad_mask"].shape[1]
             plddt_logits = plddt_logits.reshape(B, N, self.max_num_atoms_per_token, -1)
-            plddt_logits = plddt_logits[:, max_num_atoms_mask.squeeze(0)]
-            plddt_logits = pad(
-                plddt_logits,
-                (
-                    0,
-                    0,
-                    0,
-                    int(
-                        feats["atom_pad_mask"].shape[1]
-                        - feats["atom_pad_mask"].sum().item()
-                    ),
-                ),
-                value=0,
-            )
+            resolved_out = resolved_logits.new_zeros((B, A_pad, 2))
+            plddt_out = plddt_logits.new_zeros((B, A_pad, plddt_logits.shape[-1]))
+            for b_f in range(B_feat):
+                sl = slice(b_f * multiplicity, (b_f + 1) * multiplicity)
+                mask_b = max_num_atoms_mask[b_f]
+                n_atoms_b = int(mask_b.sum().item())
+                resolved_out[sl, :n_atoms_b] = resolved_logits[sl, mask_b]
+                plddt_out[sl, :n_atoms_b] = plddt_logits[sl, mask_b]
+            resolved_logits = resolved_out
+            plddt_logits = plddt_out
             atom_pad_mask = feats["atom_pad_mask"].repeat_interleave(multiplicity, 0)
             plddt = compute_aggregated_metric(plddt_logits)
 
             complex_plddt = (plddt * atom_pad_mask).sum(dim=-1) / atom_pad_mask.sum(
                 dim=-1
             )
-            token_type = feats["mol_type"].float()
-            atom_to_token = feats["atom_to_token"].float()
-            chain_id_token = feats["asym_id"].float()
+            token_type = feats["mol_type"].float().repeat_interleave(multiplicity, 0)
+            atom_to_token = (
+                feats["atom_to_token"].float().repeat_interleave(multiplicity, 0)
+            )
+            chain_id_token = feats["asym_id"].float().repeat_interleave(multiplicity, 0)
             atom_type = torch.bmm(atom_to_token, token_type.unsqueeze(-1)).squeeze(-1)
             is_ligand_atom = (atom_type == const.chain_type_ids["NONPOLYMER"]).float()
             d_atom = torch.cdist(x_pred, x_pred)
@@ -422,9 +478,9 @@ class ConfidenceHeads(nn.Module):
                 + atom_non_interface_mask * non_interface_weight
             )
 
-            complex_iplddt = (plddt * feats["atom_pad_mask"] * iplddt_weight).sum(
+            complex_iplddt = (plddt * atom_pad_mask * iplddt_weight).sum(
                 dim=-1
-            ) / torch.sum(feats["atom_pad_mask"] * iplddt_weight, dim=-1)
+            ) / torch.sum(atom_pad_mask * iplddt_weight, dim=-1)
 
         # Compute the gPDE and giPDE
         pde = compute_aggregated_metric(pde_logits, end=32)
@@ -499,8 +555,8 @@ class ConfidenceHeads(nn.Module):
         ) / (protein_ligand_interface_pair_mask.sum(dim=(1, 2)) + 1e-5)
         # finish
         token_pair_mask = token_pad_pair_mask * prob_contact
-        complex_pde = (pde * token_pair_mask).sum(dim=(1, 2)) / token_pair_mask.sum(
-            dim=(1, 2)
+        complex_pde = (pde * token_pair_mask).sum(dim=(1, 2)) / (
+            token_pair_mask.sum(dim=(1, 2)) + 1e-5
         )
         asym_id = feats["asym_id"].repeat_interleave(multiplicity, 0)
         token_interface_pair_mask = token_pair_mask * (
@@ -510,40 +566,52 @@ class ConfidenceHeads(nn.Module):
             token_interface_pair_mask.sum(dim=(1, 2)) + 1e-5
         )
 
-        # Compute design metric PDE
-        is_chain_design_token = (
-            feats["chain_design_mask"].float()
-            if feats["design_mask"].sum() > 0
-            else feats["design_mask"].float()
+        # Compute design metric PDE per record so mixed batches match singletons
+        # without requiring a host-device sync.
+        has_design_tok = feats["design_mask"].sum(dim=1, keepdim=True) > 0
+        has_design_sample = has_design_tok.squeeze(1).repeat_interleave(
+            multiplicity, 0
         )
-        is_target_token = (
-            1 - feats["chain_design_mask"].float()
-            if feats["design_mask"].sum() > 0
-            else feats["design_mask"].float()
-        )
+        is_chain_design_token = torch.where(
+            has_design_tok,
+            feats["chain_design_mask"].float(),
+            feats["design_mask"].float(),
+        ).repeat_interleave(multiplicity, 0)
+        is_target_token = torch.where(
+            has_design_tok,
+            1 - feats["chain_design_mask"].float(),
+            feats["design_mask"].float(),
+        ).repeat_interleave(multiplicity, 0)
         target_designchain_inter_mask = token_pad_pair_mask * (
             is_chain_design_token[:, :, None] * is_target_token[:, None, :]
             + is_target_token[:, :, None] * is_chain_design_token[:, None, :]
         )
+        chain_inter_count = target_designchain_inter_mask.sum(dim=(1, 2))
+        has_chain_inter = has_design_sample & (chain_inter_count > 0)
         interaction_pae = (pae * target_designchain_inter_mask).sum(dim=(1, 2)) / (
-            target_designchain_inter_mask.sum(dim=(1, 2)) + 1e-5
+            chain_inter_count + 1e-5
         )
-        min_interaction_pae = torch.min(
-            pae + (1 - target_designchain_inter_mask) * 100000
-        )[None]
+        min_interaction_pae = torch.amin(
+            pae + (1 - target_designchain_inter_mask) * 100000, dim=(1, 2)
+        )
 
-        is_design_token = feats["design_mask"].float()
+        is_design_token = feats["design_mask"].float().repeat_interleave(multiplicity, 0)
         target_design_inter_mask = token_pad_pair_mask * (
             is_design_token[:, :, None] * is_target_token[:, None, :]
             + is_target_token[:, :, None] * is_design_token[:, None, :]
         )
-        interaction_pae = (pae * target_design_inter_mask).sum(dim=(1, 2)) / (
-            target_design_inter_mask.sum(dim=(1, 2)) + 1e-5
+        design_inter_count = target_design_inter_mask.sum(dim=(1, 2))
+        has_design_inter = has_design_sample & (design_inter_count > 0)
+        design_to_target_pae = (pae * target_design_inter_mask).sum(dim=(1, 2)) / (
+            design_inter_count + 1e-5
         )
-        min_design_to_target_pae = torch.min(
-            pae + (1 - target_design_inter_mask) * 100000
-        )[None]
+        min_design_to_target_pae = torch.amin(
+            pae + (1 - target_design_inter_mask) * 100000, dim=(1, 2)
+        )
 
+        nan_pae = torch.full(
+            (pae.shape[0],), torch.nan, device=pae.device, dtype=pae.dtype
+        )
         out_dict = dict(
             pde_logits=pde_logits,
             plddt_logits=plddt_logits,
@@ -554,11 +622,18 @@ class ConfidenceHeads(nn.Module):
             complex_iplddt=complex_iplddt,
             complex_pde=complex_pde,
             complex_ipde=complex_ipde,
-            interaction_pae=interaction_pae,
-            min_design_to_target_pae=min_design_to_target_pae
-            if feats["design_mask"].sum() > 0
-            else torch.tensor([torch.nan]),
-            min_interaction_pae=min_interaction_pae,
+            interaction_pae=torch.where(
+                has_chain_inter, interaction_pae, nan_pae
+            ),
+            design_to_target_pae=torch.where(
+                has_design_inter, design_to_target_pae, nan_pae
+            ),
+            min_design_to_target_pae=torch.where(
+                has_design_inter, min_design_to_target_pae, nan_pae
+            ),
+            min_interaction_pae=torch.where(
+                has_chain_inter, min_interaction_pae, nan_pae
+            ),
         )
 
         # weighted
@@ -571,7 +646,7 @@ class ConfidenceHeads(nn.Module):
         out_dict["interface_pae_value_unweighted"] = interface_pae_value_unweighted
 
         out_dict["pae_logits"] = pae_logits
-        out_dict["pae"] = compute_aggregated_metric(pae_logits, end=32)
+        out_dict["pae"] = pae
 
         try:
             (
@@ -606,13 +681,17 @@ class ConfidenceHeads(nn.Module):
             out_dict["design_to_target_ipsae"] = design_to_target_ipsae
             out_dict["target_to_design_ipsae"] = target_to_design_ipsae
             out_dict["chain_pair_ipsae"] = chain_pair_ipsae
-        except Exception as e:
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                raise
             print(f"Error in compute_ptms: {e}")
             out_dict["ptm"] = torch.zeros_like(complex_plddt)
             out_dict["iptm"] = torch.zeros_like(complex_plddt)
             out_dict["ligand_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["protein_iptm"] = torch.zeros_like(complex_plddt)
-            out_dict["pair_chains_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["pair_chains_iptm"] = {}
             out_dict["design_to_target_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["design_residue_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["design_iptm"] = torch.zeros_like(complex_plddt)
@@ -622,6 +701,23 @@ class ConfidenceHeads(nn.Module):
             out_dict["design_ipsae_min"] = torch.zeros_like(complex_plddt)
             out_dict["design_to_target_ipsae"] = torch.zeros_like(complex_plddt)
             out_dict["target_to_design_ipsae"] = torch.zeros_like(complex_plddt)
-            out_dict["chain_pair_ipsae"] = torch.zeros_like(complex_plddt)
+            out_dict["chain_pair_ipsae"] = {}
+        except Exception as e:
+            print(f"Error in compute_ptms: {e}")
+            out_dict["ptm"] = torch.zeros_like(complex_plddt)
+            out_dict["iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["ligand_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["protein_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["pair_chains_iptm"] = {}
+            out_dict["design_to_target_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["design_residue_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["design_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["design_iiptm"] = torch.zeros_like(complex_plddt)
+            out_dict["target_ptm"] = torch.zeros_like(complex_plddt)
+            out_dict["design_ptm"] = torch.zeros_like(complex_plddt)
+            out_dict["design_ipsae_min"] = torch.zeros_like(complex_plddt)
+            out_dict["design_to_target_ipsae"] = torch.zeros_like(complex_plddt)
+            out_dict["target_to_design_ipsae"] = torch.zeros_like(complex_plddt)
+            out_dict["chain_pair_ipsae"] = {}
 
         return out_dict

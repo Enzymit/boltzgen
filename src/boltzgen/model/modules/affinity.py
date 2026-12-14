@@ -18,8 +18,13 @@ class GaussianSmearing(torch.nn.Module):
     ) -> None:
         super().__init__()
         offset = torch.linspace(start, stop, num_gaussians)
+        step = (
+            torch.linspace(start, stop, num_gaussians, device="cpu")
+            if offset.is_meta
+            else offset
+        )
         self.num_gaussians = num_gaussians
-        self.coeff = -0.5 / (offset[1] - offset[0]).item() ** 2
+        self.coeff = -0.5 / (step[1] - step[0]).item() ** 2
         self.register_buffer("offset", offset)
 
     def forward(self, dist):
@@ -83,13 +88,12 @@ class AffinityModule(nn.Module):
         use_kernels: bool = False,
     ):
         z = self.z_linear(self.z_norm(z))
-        z = z.repeat_interleave(multiplicity, 0)
-
         z = (
             z
             + self.s_to_z_prod_in1(s_inputs)[:, :, None, :]
             + self.s_to_z_prod_in2(s_inputs)[:, None, :, :]
         )
+        z = z.repeat_interleave(multiplicity, 0)
 
         token_to_rep_atom = feats["token_to_rep_atom"]
         token_to_rep_atom = token_to_rep_atom.repeat_interleave(multiplicity, 0)

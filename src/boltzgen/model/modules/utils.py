@@ -38,7 +38,7 @@ class SwiGLU(Module):
 def center(atom_coords, atom_mask):
     atom_mean = torch.sum(
         atom_coords * atom_mask[:, :, None], dim=1, keepdim=True
-    ) / torch.sum(atom_mask[:, :, None], dim=1, keepdim=True)
+    ) / torch.sum(atom_mask[:, :, None], dim=1, keepdim=True).clamp(min=1e-7)
     atom_coords = atom_coords - atom_mean
     return atom_coords
 
@@ -106,7 +106,12 @@ class GaussianSmearing(torch.nn.Module):
     def __init__(self, start=0.0, stop=5.0, num_gaussians=50):
         super().__init__()
         offset = torch.linspace(start, stop, num_gaussians)
-        self.coeff = -0.5 / (offset[1] - offset[0]).item() ** 2
+        step = (
+            torch.linspace(start, stop, num_gaussians, device="cpu")
+            if offset.is_meta
+            else offset
+        )
+        self.coeff = -0.5 / (step[1] - step[0]).item() ** 2
         self.register_buffer("offset", offset)
 
     def forward(self, dist):

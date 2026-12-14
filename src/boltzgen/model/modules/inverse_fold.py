@@ -17,7 +17,12 @@ class GaussianSmearing(torch.nn.Module):
     def __init__(self, start=0.0, stop=5.0, num_gaussians=50):
         super().__init__()
         offset = torch.linspace(start, stop, num_gaussians)
-        self.coeff = -0.5 / (offset[1] - offset[0]).item() ** 2
+        step = (
+            torch.linspace(start, stop, num_gaussians, device="cpu")
+            if offset.is_meta
+            else offset
+        )
+        self.coeff = -0.5 / (step[1] - step[0]).item() ** 2
         self.register_buffer("offset", offset)
 
     def forward(self, dist):
@@ -477,11 +482,12 @@ class InverseFoldingEncoder(nn.Module):
             )
             a = torch.bmm(atom_to_token_mean.transpose(1, 2), atom_feats)
 
-            atom_mask = feats["atom_pad_mask"]
-            atom_padding_sum_to_token = torch.bmm(
-                atom_to_token.transpose(1, 2), 1 - atom_mask.unsqueeze(-1)
-            )
-            assert atom_padding_sum_to_token[valid_mask].sum() == 0
+            if self.training:
+                atom_mask = feats["atom_pad_mask"]
+                atom_padding_sum_to_token = torch.bmm(
+                    atom_to_token.transpose(1, 2), 1 - atom_mask.unsqueeze(-1)
+                )
+                assert atom_padding_sum_to_token[valid_mask].sum() == 0
         a = a[valid_mask]
 
         node_attr = torch.cat(
@@ -633,7 +639,9 @@ class InverseFoldingDecoder(nn.Module):
         logits = self.predictor(s)
 
         B, N = valid_mask.shape
-        logist_dense = torch.zeros(B, N, self.num_res_type, device=logits.device)
+        logist_dense = torch.zeros(
+            B, N, self.num_res_type, device=logits.device, dtype=logits.dtype
+        )
         logist_dense[valid_mask] = logits
 
         out_dict = {
@@ -674,8 +682,8 @@ class InverseFoldingDecoder(nn.Module):
         # Non-design residues are not sampled and used as the condition. So the order should filter them out.
         if num_not_design > 0:
             id_not_design = torch.where(~design_mask)[0].cpu().numpy().tolist()
-            for i in id_not_design:
-                order.remove(i)
+            not_design_set = set(id_not_design)
+            order = [i for i in order if i not in not_design_set]
             decoded_seq = torch.zeros(num_nodes, const.num_tokens, device=s.device)
             logits = torch.zeros(num_nodes, const.num_tokens, device=s.device)
             decoded_seq[~design_mask] = logits[~design_mask] = feats["res_type_clone"][
@@ -690,12 +698,21 @@ class InverseFoldingDecoder(nn.Module):
             sym_groups, position_to_group = self._build_symmetric_groups(
                 feats, valid_mask, design_mask
             )
-            sampled = set(torch.where(~design_mask)[0].cpu().numpy().tolist()) if num_not_design > 0 else set()
+            sampled = set(not_design_set) if num_not_design > 0 else set()
         else:
             sym_groups, position_to_group = {}, {}
             sampled = set()
 
         src_idx, dst_idx = edge_idx[0], edge_idx[1]
+        # Pre-group incoming edges by dst_idx once so the autoregressive loop
+        # avoids per-residue `dst_idx == pos` boolean-indexing GPU-CPU syncs.
+        edge_perm = torch.argsort(dst_idx, stable=True)
+        src_sorted = src_idx[edge_perm]
+        z_sorted = z[edge_perm]
+        dst_counts = torch.bincount(dst_idx, minlength=num_nodes)
+        dst_offsets = torch.zeros(num_nodes + 1, dtype=torch.long, device=s.device)
+        dst_offsets[1:] = torch.cumsum(dst_counts, dim=0)
+        dst_offsets_cpu = dst_offsets.cpu().tolist()
 
         # decoding in order
         for i in order:
@@ -713,9 +730,10 @@ class InverseFoldingDecoder(nn.Module):
             aggregated_logits = None
             for pos in positions:
                 s_pos = s[pos : pos + 1]
-                edge_mask_pos = dst_idx == pos
-                z_pos = z[edge_mask_pos]
-                src_idx_pos = src_idx[edge_mask_pos]
+                start = dst_offsets_cpu[pos]
+                end = dst_offsets_cpu[pos + 1]
+                z_pos = z_sorted[start:end]
+                src_idx_pos = src_sorted[start:end]
                 res_type_pos = decoded_seq[src_idx_pos]
                 res_rep = self.seq_to_s(res_type_pos)
                 neighbors_rep_pos = torch.concat([z_pos, s[src_idx_pos] + res_rep], dim=-1)
@@ -733,6 +751,17 @@ class InverseFoldingDecoder(nn.Module):
             # Average logits across symmetric positions
             aggregated_logits = aggregated_logits / len(positions)
 
+            # Combine per-residue constraints across all tied symmetric positions.
+            if len(positions) > 1:
+                group_mask = per_residue_mask[positions].amin(dim=0, keepdim=True)
+                if not bool((group_mask > -self.inf / 2).any().item()):
+                    raise ValueError(
+                        f"Conflicting amino acid constraints across tied symmetric positions {positions}: "
+                        "no amino acid is allowed by all positions in the group."
+                    )
+            else:
+                group_mask = per_residue_mask[i : i + 1]
+
             # Sample from aggregated logits
             pred_canonical = (
                 aggregated_logits[
@@ -740,39 +769,46 @@ class InverseFoldingDecoder(nn.Module):
                     const.canonicals_offset : len(const.canonical_tokens)
                     + const.canonicals_offset,
                 ]
-                + per_residue_mask[i : i + 1]  # Position-specific mask
+                + group_mask
             )
             if self.sampling_temperature is None:
                 ids_canonical = torch.argmax(pred_canonical, dim=-1)
             else:
                 ids_canonical = torch.multinomial(
-                    F.softmax(pred_canonical / self.sampling_temperature, dim=-1),
+                    F.softmax(pred_canonical.float() / self.sampling_temperature, dim=-1),
                     num_samples=1,
                 ).squeeze(-1)
 
             ids = ids_canonical + const.canonicals_offset
-            pred_one_hot = F.one_hot(ids, num_classes=const.num_tokens)
+            pred_one_hot = F.one_hot(ids, num_classes=const.num_tokens).to(
+                decoded_seq.dtype
+            )
+            agg_logits_cast = aggregated_logits.to(logits.dtype)
 
             # Apply same residue to all symmetric positions
             for pos in positions:
                 decoded_seq[pos] = pred_one_hot
-                logits[pos] = aggregated_logits
+                logits[pos] = agg_logits_cast
                 if self.tie_symmetric_sequences:
                     sampled.add(pos)
 
         n_tokens = valid_mask.shape[1]
-        res_type = torch.zeros(1, n_tokens, self.num_res_type, device=s.device)
+        res_type = torch.zeros(
+            1, n_tokens, self.num_res_type, device=s.device, dtype=decoded_seq.dtype
+        )
         res_type[valid_mask] = decoded_seq
         unk_ids = torch.full(
             [(~valid_mask).sum().item()], const.tokens.index("UNK"), device=s.device
         )
         unk_value = F.one_hot(unk_ids, num_classes=const.num_tokens)
-        res_type[~valid_mask] = unk_value.float()
+        res_type[~valid_mask] = unk_value.to(res_type.dtype)
         feats["res_type"] = res_type.long()
 
-        logist_dense = torch.zeros(1, n_tokens, self.num_res_type, device=logits.device)
+        logist_dense = torch.zeros(
+            1, n_tokens, self.num_res_type, device=logits.device, dtype=logits.dtype
+        )
         logist_dense[valid_mask] = logits
-        logist_dense[~valid_mask] = feats["res_type_clone"][~valid_mask].float()
+        logist_dense[~valid_mask] = feats["res_type_clone"][~valid_mask].to(logits.dtype)
 
         out_dict = {
             "logits": logist_dense,
